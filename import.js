@@ -60,7 +60,12 @@ function parseImport(text) {
     const f = l.includes('|') ? l.split('|') : l.includes('\t') ? l.split('\t') : null;   // 파이프 또는 탭(스프레드시트 복사)
     const fields = f && f.map(x => x.trim());
     if (fields && fields[0] === '호실') return;                     // 머리글 줄
-    out.rows.push({ line: i + 1, raw: raw.trim(), fields });
+    const row = { line: i + 1, raw: raw.trim(), fields };
+    if (!fields) { row.fields = ['', '', '', '', '', '']; row.colFix = '구분자(|)가 없어 칸을 나누지 못했습니다. 아래 원문을 보고 칸마다 직접 채우세요'; }
+    else if (fields.length < 5) { row.colFix = `열이 ${fields.length}개라 부족한 칸을 비워 두었습니다. 칸을 확인하세요`; while (row.fields.length < 6) row.fields.push(''); }
+    else if (fields.length > 6) { row.colFix = `열이 ${fields.length}개라 6번째 이후는 메모로 합쳤습니다. 칸을 확인하세요`; row.fields = [...fields.slice(0, 5), fields.slice(5).join(' ')]; }
+    else if (fields.length === 5) row.fields = [...fields, ''];
+    out.rows.push(row);
   });
   if (out.rows.length > IMP.MAX_ROWS) out.fatal = `행이 너무 많습니다 (${out.rows.length}행, 최대 ${IMP.MAX_ROWS}행)`;
   return out;
@@ -88,55 +93,55 @@ function matchPatient(room, name, forcedPid) {
 
 /* ---------- 3. 행 검증 ---------- */
 function evalRow(r, i, ov) {
-  const issues = [], add = (lv, msg) => issues.push({ lv, msg });
-  const res = { i, line: r.line, raw: r.raw, issues, items: [], learn: [], patient: null, kind: null, entry: null, disp: {} };
+  const issues = [], add = (lv, msg, cell) => issues.push({ lv, msg, cell });
+  const res = { i, line: r.line, raw: r.raw, issues, items: [], learn: [...(ov.learn || [])], patient: null, kind: null, entry: null, disp: {}, f: r.fields };
   const f = r.fields;
   if (!f) { add('error', '구분자(|)가 없습니다. 형식: 호실|시간|성명|이동수단|처방|메모'); return res; }
   if (f.length < 5 || f.length > 6) { add('error', `열이 ${f.length}개입니다 (5~6개 필요: 호실|시간|성명|이동수단|처방|메모)`); return res; }
   const forcedP = ov.pid ? patient(ov.pid) : null;       // 사용자가 직접 고른 환자 (호실/성명 판독 오류를 우회)
-  const unsure = [];
+  const unsure = [], UNSURE_CELL = { '호실': 'room', '시간': 'time', '성명': 'name', '이동수단': 'mob', '처방': 'rx' };
   const clean = (s, label) => { if (s.includes('?')) unsure.push(label); return s.replace(/\?/g, '').trim(); };   // AI가 ? 로 표시한 불확실 항목
 
   // 호실
   const roomS = clean(f[0], '호실'); let room = null, m;
   if ((m = roomS.match(/^(\d{1,2})\s*호?$/))) room = +m[1]; else if ((m = roomS.match(/^12(\d{2})$/))) room = +m[1];
   if (forcedP) room = forcedP.room;
-  else if (!room || !roomOf(room)) { add('error', `호실 "${f[0]}"을(를) 해석할 수 없습니다 (1~19)`); room = null; }
+  else if (!room || !roomOf(room)) { add('error', `호실 "${f[0]}"을(를) 해석할 수 없습니다 (1~19)`, 'room'); room = null; }
   // 시간
   let hm = parseHM(clean(f[1], '시간'));
   const toPm = h => ({ h: h.h + 12, m: h.m, str: `${pad(h.h + 12)}:${pad(h.m)}` });
-  if (!hm) add('error', `시간 "${f[1]}" 형식 오류 (24시간제 HH:MM, 예: 09:30)`);
+  if (!hm) add('error', `시간 "${f[1]}" 형식 오류 (24시간제 HH:MM, 예: 09:30)`, 'time');
   else if (ov.pm && hm.h >= 1 && hm.h <= 8) hm = toPm(hm);
-  else { const w = timeWarn(hm.h); if (w) { add('warn', w); if (hm.h >= 1 && hm.h <= 8) res.pmAvail = true; } }
+  else { const w = timeWarn(hm.h); if (w) { add('warn', w, 'time'); if (hm.h >= 1 && hm.h <= 8) res.pmAvail = true; } }
   const time = hm?.str || null;
   // 성명
   const name = clean(f[2], '성명').replace(/\s+/g, '');
   const nameOk = /^[가-힣A-Za-z·]{2,20}$/.test(name);
-  if (!nameOk && !forcedP) add('error', `성명 "${f[2]}" 형식 오류 (한글/영문 2~20자)`);
+  if (!nameOk && !forcedP) add('error', `성명 "${f[2]}" 형식 오류 (한글/영문 2~20자)`, 'name');
   // 이동수단
   const mobRaw = clean(f[3], '이동수단');
   const mob = ov.mob || MOB_ALIAS[nk(mobRaw)];
-  if (!mob) add('error', mobRaw ? `이동수단 "${f[3]}"을(를) 알 수 없습니다 (혼자/워커/베드/휠체어)` : '이동수단이 비어 있거나 읽을 수 없습니다 — 선택하세요');
+  if (!mob) add('error', mobRaw ? `이동수단 "${f[3]}"을(를) 알 수 없습니다 (혼자/워커/베드/휠체어)` : '이동수단이 비어 있거나 읽을 수 없습니다 — 선택하세요', 'mob');
   // 처방
   const rxS = clean(f[4], '처방');
   const tokens = rxS.split('+').map(x => x.trim()).filter(Boolean);
-  if (!tokens.length) add('error', '처방이 비어 있습니다');
-  if (tokens.length > IMP.MAX_ITEMS) add('error', `처방이 ${tokens.length}개입니다 (최대 ${IMP.MAX_ITEMS}개)`);
+  if (!tokens.length) add('error', '처방이 비어 있습니다', 'rx');
+  if (tokens.length > IMP.MAX_ITEMS) add('error', `처방이 ${tokens.length}개입니다 (최대 ${IMP.MAX_ITEMS}개)`, 'rx');
   tokens.slice(0, IMP.MAX_ITEMS).forEach((tok, k) => {
     const t = tok.match(/^(.*?)\s*(?:@\s*(\d{1,2}\s*:\s*\d{2})|\(\s*(\d{1,2}\s*:\s*\d{2})\s*\))?$/);
     const label = (t[1] || '').trim(), atRaw = t[2] || t[3];
     const item = { token: label, at: null, cat: null, state: 'none', cands: [] };
     res.items.push(item);
-    if (!label) { add('error', `처방 ${k + 1}번째 시술 이름이 비어 있습니다`); return; }
+    if (!label) { add('error', `처방 ${k + 1}번째 시술 이름이 비어 있습니다`, 'rx'); return; }
     if (atRaw) {
       let h = parseHM(atRaw.replace(/\s/g, ''));
-      if (!h) add('error', `"${label}"의 시간 "${atRaw}" 형식 오류`);
+      if (!h) add('error', `"${label}"의 시간 "${atRaw}" 형식 오류`, 'rx');
       else {
         if (ov.pm && h.h >= 1 && h.h <= 8) h = toPm(h);
         item.at = h.str;
         const w = timeWarn(h.h);
-        if (w) { add('warn', `"${label}" ${w}`); if (h.h >= 1 && h.h <= 8) res.pmAvail = true; }
-        else if (time && tmin(h.str) <= tmin(time)) add('warn', `"${label}" 시간 ${h.str}이(가) 시작 시간 ${time}보다 빠르거나 같습니다`);
+        if (w) { add('warn', `"${label}" ${w}`, 'rx'); if (h.h >= 1 && h.h <= 8) res.pmAvail = true; }
+        else if (time && tmin(h.str) <= tmin(time)) add('warn', `"${label}" 시간 ${h.str}이(가) 시작 시간 ${time}보다 빠르거나 같습니다`, 'rx');
       }
     }
     const forced = ov.cids?.[k];
@@ -145,29 +150,30 @@ function evalRow(r, i, ov) {
     else {
       const c = findCats(label);
       if (c.length === 1) { item.cat = c[0]; item.state = 'ok'; }
-      else if (c.length > 1) { item.state = 'ambig'; item.cands = c; add('error', `시술 "${label}"이(가) 여러 시술과 일치합니다 — 선택하세요`); }
-      else { item.state = 'none'; add('error', `시술 "${label}"이(가) 등록되어 있지 않습니다 — 선택하거나 설정에서 등록하세요`); }
+      else if (c.length > 1) { item.state = 'ambig'; item.cands = c; add('error', `시술 "${label}"이(가) 여러 시술과 일치합니다 — 선택하세요`, 'rx'); }
+      else { item.state = 'none'; add('error', `시술 "${label}"이(가) 등록되어 있지 않습니다 — 선택하거나 설정에서 등록하세요`, 'rx'); }
     }
   });
   const used = res.items.filter(x => x.state === 'ok');
-  if (tokens.length && res.items.length && !used.length && !issues.some(x => x.lv === 'error')) add('error', '모든 시술이 제외되었습니다');
+  if (tokens.length && res.items.length && !used.length && !issues.some(x => x.lv === 'error')) add('error', '모든 시술이 제외되었습니다', 'rx');
   const tids = [...new Set(used.map(x => x.cat.id))];
-  if (used.length !== tids.length) add('warn', '같은 시술이 중복되어 하나로 합칩니다');
+  if (used.length !== tids.length) add('warn', '같은 시술이 중복되어 하나로 합칩니다', 'rx');
   // 메모
   const memoS = (f[5] || '').trim();
-  if (memoS.length > IMP.MAX_MEMO) add('error', `메모가 너무 깁니다 (${memoS.length}자, 최대 ${IMP.MAX_MEMO}자)`);
+  if (memoS.length > IMP.MAX_MEMO) add('error', `메모가 너무 깁니다 (${memoS.length}자, 최대 ${IMP.MAX_MEMO}자)`, 'memo');
   // 환자
   if (forcedP || (room && nameOk)) {
     const pm = matchPatient(room, name, ov.pid);
     res.patient = pm.p; res.kind = pm.kind;
-    if (pm.kind === 'similar') add('warn', `이름 유사 매칭: 시트 "${name}" → 등록 "${pm.p.name}" (${roomTag(pm.p)}) 맞는지 확인하세요`);
-    else if (pm.kind === 'otherRoom') add('warn', `호실 불일치: 시트 ${room}호 / 등록 ${pm.p.room}호 "${pm.p.name}" 맞는지 확인하세요`);
-    else if (!pm.p) add('error', pm.kind === 'ambiguous' ? `${room}호에 같은 이름이 여러 명입니다 — 환자를 선택하세요` : `병실에 등록된 환자가 아닙니다 (${room}호 "${name}") — 환자를 선택하세요`);
+    if (pm.kind === 'similar') add('warn', `이름 유사 매칭: 시트 "${name}" → 등록 "${pm.p.name}" (${roomTag(pm.p)}) 맞는지 확인하세요`, 'name');
+    else if (pm.kind === 'otherRoom') add('warn', `호실 불일치: 시트 ${room}호 / 등록 ${pm.p.room}호 "${pm.p.name}" 맞는지 확인하세요`, 'name');
+    else if (!pm.p) add('error', pm.kind === 'ambiguous' ? `${room}호에 같은 이름이 여러 명입니다 — 환자를 선택하세요` : `병실에 등록된 환자가 아닙니다 (${room}호 "${name}") — 환자를 선택하세요`, 'name');
   }
   const stillUnsure = [...new Set(unsure)].filter(u => !(ov.mob && u === '이동수단') && !(forcedP && (u === '성명' || u === '호실')) && !(ov.cids && Object.keys(ov.cids).length && u === '처방'));
-  if (stillUnsure.length) add('warn', `AI가 불확실로 표시한 항목: ${stillUnsure.join(', ')}`);
+  if (stillUnsure.length) add('warn', `AI가 불확실로 표시한 항목: ${stillUnsure.join(', ')}`, UNSURE_CELL[stillUnsure[0]]);
 
-  res.disp = { room: f[0], time: f[1], name: f[2], mob: mob ? MOB[mob].label : (f[3] || '(없음)') };
+  res.disp = { room: f[0], time: time || f[1], name: f[2], mob: mob ? MOB[mob].label : (f[3] || '') };
+  if (r.colFix) add('warn', r.colFix);
   if (!issues.some(x => x.lv === 'error') && res.patient && time && mob) {
     const sub = res.items.filter(x => x.state === 'ok' && x.at).map(x => `${x.cat.label} ${x.at}`).join(' · ');   // 둘째 시술부터의 시작 시간은 메모로 보존
     res.entry = { pid: res.patient.id, time, tids, mob, memo: [sub, memoS].filter(Boolean).join(' · ') };
@@ -216,36 +222,57 @@ function evalAll() {
   return { rows, notes, needAck, existing: existing.length };
 }
 
-/* ---------- 5. 미리보기 UI ---------- */
-function impSelect(attrs, placeholder, opts, selected) {
-  return `<select ${attrs}><option value="">${placeholder}</option>${opts.map(o => `<option value="${o.v}" ${o.v === selected ? 'selected' : ''}>${esc(o.t)}</option>`).join('')}</select>`;
+/* ---------- 5. 미리보기 UI: 엑셀처럼 칸을 눌러 고치는 격자 ----------
+   진실의 원천 = imp.parsed.rows[i].fields (6칸). 칸을 고치면 그 값을 바로 바꾸고 전체를 다시 검증한다.
+   imp.ov[i] = 선택/변환 보조값 { pid(환자 확정), pm(오후 변환), include, learn(별칭 학습) } */
+const CELLS = [['room', '호실'], ['time', '시간'], ['name', '성명'], ['mob', '이동'], ['rx', '처방'], ['memo', '메모']];
+const CELL_IDX = { room: 0, time: 1, name: 2, mob: 3, rx: 4, memo: 5 };
+const patientsSorted = () => [...db.patients].sort((a, b) => a.room - b.room || a.bed - b.bed);
+function impOptions(opts, selected, placeholder) {
+  return `<option value="">${placeholder}</option>` + opts.map(o => `<option value="${esc(o.v)}" ${String(o.v) === String(selected) ? 'selected' : ''}>${esc(o.t)}</option>`).join('');
+}
+function cellLevel(r, key) {
+  const is = r.issues.filter(x => x.cell === key);
+  return is.some(x => x.lv === 'error') ? 'error' : is.length ? 'warn' : '';
+}
+function cellText(r, key) {
+  if (key === 'rx') return r.items.length ? r.items.map(it => (it.cat ? it.cat.label : it.token || '?') + (it.at ? ' ' + it.at : '')).join(' + ') : r.f[4];
+  if (key === 'time') return r.disp.time;
+  if (key === 'mob') return r.disp.mob;
+  return r.f[CELL_IDX[key]];
+}
+function editorHtml(r, key) {
+  const i = r.i, d = `data-cell="${key}" data-i="${i}"`;
+  if (key === 'room') return `<select ${d} aria-label="호실">${impOptions(ROOMS.map(x => ({ v: x.no, t: `${x.no}호` })), r.patient ? r.patient.room : parseInt(r.f[0], 10) || '', '호실 선택')}</select>`;
+  if (key === 'time') return `<input type="time" ${d} value="${/^\d\d:\d\d$/.test(r.disp.time) ? r.disp.time : ''}" aria-label="시간">`;
+  if (key === 'name') return `<select ${d} aria-label="성명">${impOptions(patientsSorted().map(p => ({ v: p.id, t: `${roomTag(p)} ${p.name}` })), r.patient?.id || '', '환자 선택 (등록된 환자만)')}</select>`;
+  if (key === 'mob') return `<select ${d} aria-label="이동수단">${impOptions(Object.entries(MOB).map(([k, v]) => ({ v: k, t: v.label })), Object.keys(MOB).find(k => MOB[k].label === r.disp.mob) || '', '이동수단 선택')}</select>`;
+  if (key === 'memo') return `<input type="text" ${d} value="${esc(r.f[5] || '')}" placeholder="메모 (선택)" autocomplete="off" aria-label="메모">`;
+  // 처방: 시술마다 선택 상자 + 시작 시간, 마지막에 추가용 선택 상자
+  const catOpts = db.cats.map(c => ({ v: c.id, t: c.label }));
+  const lines = r.items.map((it, k) => `<div class="irx">
+      <select data-cell="rxk" data-i="${i}" data-k="${k}" aria-label="시술 ${k + 1}">${impOptions([...catOpts, { v: '__rm__', t: '✕ 이 시술 삭제' }], it.cat?.id || '', it.token ? `"${it.token}" → 시술 선택` : '시술 선택')}</select>
+      <input type="time" data-cell="rxat" data-i="${i}" data-k="${k}" value="${it.at || ''}" aria-label="시술 ${k + 1} 시작 시간(선택)"></div>`).join('');
+  const add = r.items.length < IMP.MAX_ITEMS ? `<select data-cell="rxadd" data-i="${i}" aria-label="시술 추가">${impOptions(catOpts, '', '＋ 시술 추가')}</select>` : '';
+  return `<div class="irxs">${lines}${add}</div>`;
 }
 function rowHtml(r) {
-  const ov = imp.ov[r.i] || {};
-  const patientOpts = [...db.patients].sort((a, b) => a.room - b.room || a.bed - b.bed).map(p => ({ v: p.id, t: `${roomTag(p)} ${p.name}` }));
-  const needPatient = !r.patient || ['similar', 'otherRoom', 'ambiguous'].includes(r.kind);
+  const ov = imp.ov[r.i] || {}, ed = imp.edit && imp.edit.i === r.i ? imp.edit.k : null;
+  const cells = CELLS.map(([k, label]) => {
+    const lv = cellLevel(r, k), txt = cellText(r, k);
+    return `<button type="button" class="cl c-${k} ${lv} ${ed === k ? 'on' : ''}" data-act="impCell" data-i="${r.i}" data-k="${k}" aria-label="${label} 수정"><small>${label}</small><span>${txt ? esc(txt) : '<i>비어 있음</i>'}</span></button>`;
+  }).join('');
   const pmBtn = r.pmAvail ? `<button type="button" class="btn sm" data-act="impPm" data-i="${r.i}">오후로 변환 (+12시간)</button>` : (ov.pm ? `<button type="button" class="btn sm" data-act="impPm" data-i="${r.i}">변환 취소</button>` : '');
-  const mobBad = r.issues.some(x => x.lv === 'error' && x.msg.startsWith('이동수단'));
-  const fixes = [];
-  if (pmBtn) fixes.push(pmBtn);
-  if (needPatient) fixes.push(impSelect(`data-ov="pid" data-i="${r.i}"`, '환자 선택', patientOpts, ov.pid || ''));
-  if (mobBad || ov.mob) fixes.push(impSelect(`data-ov="mob" data-i="${r.i}"`, '이동수단 선택', Object.entries(MOB).map(([k, v]) => ({ v: k, t: v.label })), ov.mob || ''));
-  r.items.forEach((it, k) => {
-    if (['ambig', 'none'].includes(it.state) || ov.cids?.[k]) {
-      const cands = it.state === 'ambig' ? it.cands : db.cats;
-      fixes.push(impSelect(`data-ov="cid" data-i="${r.i}" data-k="${k}"`, `"${esc(it.token)}" 시술 선택`, [...cands.map(c => ({ v: c.id, t: c.label })), { v: '__skip__', t: '이 시술 제외' }], ov.cids?.[k] || ''));
-    }
-  });
-  const items = r.items.map(it => `<span class="pill ${it.state === 'skip' ? 'skip' : ''}">${esc(it.cat ? it.cat.label : it.token || '?')}${it.at ? ' ' + it.at : ''}</span>`).join(' ');
   return `<div class="ir ${r.level}">
     <label class="ick"><input type="checkbox" data-ov="include" data-i="${r.i}" ${r.include ? 'checked' : ''} ${r.level === 'error' ? 'disabled' : ''} aria-label="가져오기"></label>
     <div class="ib">
-      <div class="il1"><span class="lno">${r.line}행</span><b>${esc(r.disp.room || '')}호 ${esc(r.disp.time || '')} ${esc(r.disp.name || '')}</b> <span class="chip solo">${esc(r.disp.mob || '')}</span></div>
-      ${r.items.length ? `<div class="il2">→ ${items}</div>` : ''}
-      <div class="il3">${r.patient ? `✓ ${esc(roomTag(r.patient))} ${esc(r.patient.name)}` : '환자 미확정'}</div>
+      <div class="il1"><span class="lno">${r.manual ? '추가' : r.line + '행'}</span><button type="button" class="linkbtn" data-act="impDel" data-i="${r.i}">행 삭제</button></div>
+      <div class="cells">${cells}</div>
+      ${ed ? `<div class="ied">${editorHtml(r, ed)}</div>` : ''}
       ${r.issues.map(x => `<div class="iis ${x.lv}">${x.lv === 'error' ? '✕' : '△'} ${esc(x.msg)}</div>`).join('')}
-      ${fixes.length ? `<div class="ifix">${fixes.join('')}</div>` : ''}
-      <div class="iraw">${esc(r.raw)}</div>
+      ${pmBtn ? `<div class="ifix">${pmBtn}</div>` : ''}
+      <div class="il3">${r.patient ? `✓ ${esc(roomTag(r.patient))} ${esc(r.patient.name)}` : '환자 미확정'}</div>
+      ${r.raw ? `<div class="iraw">${esc(r.raw)}</div>` : ''}
     </div></div>`;
 }
 function renderImpPreview() {
@@ -256,7 +283,7 @@ function renderImpPreview() {
   rows.forEach(r => cnt[r.level]++);
   const take = rows.filter(r => r.include && r.entry).length;
   const box = $('#impPreview'); if (!box) return;
-  box.innerHTML = !imp.text.trim() ? '' : `
+  box.innerHTML = !imp.text.trim() && !rows.length ? '' : `
     <div class="isum"><span>총 <b>${rows.length}</b>행</span><span class="s-ok">바로 가져오기 <b>${cnt.ok}</b></span><span class="s-warn">확인 필요 <b>${cnt.warn}</b></span><span class="s-err">오류 <b>${cnt.error}</b></span></div>
     ${notes.map(n => `<div class="iis ${n.lv} gnote">${n.lv === 'error' ? '✕' : '△'} ${esc(n.msg)}</div>`).join('')}
     ${needAck ? `<label class="chk"><input type="checkbox" data-ov="ackDate" ${imp.ackDate ? 'checked' : ''}> 날짜가 달라도 오늘 일정으로 가져오기</label>` : ''}
@@ -264,7 +291,7 @@ function renderImpPreview() {
       <select data-ov="mode"><option value="add" ${imp.mode === 'add' ? 'selected' : ''}>추가 (같은 일정은 건너뜀)</option><option value="replace" ${imp.mode === 'replace' ? 'selected' : ''}>오늘 치료 일정을 모두 지우고 교체</option></select></div>` : ''}
     ${rows.some(r => r.pmAvail) ? `<button type="button" class="btn" data-act="impAllPm">1~8시로 읽힌 시간 ${rows.filter(r => r.pmAvail).length}건을 모두 오후로 변환 (+12시간)</button>` : ''}
     ${cnt.warn ? `<button type="button" class="btn" data-act="impAllWarn">확인 필요 ${cnt.warn}건도 모두 선택</button>` : ''}
-    ${cnt.error ? '<p class="note">오류 행은 가져오지 않습니다. 아래 선택으로 고치거나, 원본 텍스트를 수정하세요.</p>' : ''}
+    ${cnt.error ? '<p class="note">빨간 칸을 눌러 바로 고치세요. 오류 행은 고칠 때까지 가져오지 않습니다.</p>' : ''}
     <div class="irows">${rows.map(rowHtml).join('')}</div>`;
   const go = $('#impGo');
   if (go) { go.disabled = !take || (needAck && !imp.ackDate); go.textContent = take ? `선택한 ${take}건 가져오기` : '가져올 항목 없음'; }
@@ -274,9 +301,9 @@ function renderImpPreview() {
 function openBulk() {
   if (!db.patients.length) return noPatientSheet();
   if (!db.cats.length) return noCatSheet();
-  imp = { text: '', parsed: { rows: [], meta: {} }, ov: {}, mode: 'add', ackDate: false };
+  imp = { text: '', parsed: { rows: [], meta: {} }, ov: {}, mode: 'add', ackDate: false, edit: null };
   openSheet(`<h2>치료 일정 일괄 입력</h2>
-    <p class="note">사진을 AI로 변환한 텍스트를 붙여넣으면 형식·환자·시술을 검증한 뒤 한 번에 넣습니다. 날짜는 항상 오늘입니다.</p>
+    <p class="note">사진을 AI로 변환한 텍스트를 붙여넣으면 표로 바뀝니다. 틀린 칸(빨강)을 눌러 바로 고치고 한 번에 넣습니다. 날짜는 항상 오늘입니다.</p>
     <details class="howto"><summary>AI 변환 규칙 · 형식 보기</summary>
       <p class="note">아래 규칙을 AI(ChatGPT, Claude 등)에 미리 넣어 두고 일정표 사진을 보내면, 이 앱이 받는 형식으로 변환해 줍니다.</p>
       <label class="chk"><input type="checkbox" id="impRoster"> 등록 환자 명단 포함 (필기 보정용, 환자 이름이 AI 서비스로 전송됩니다)</label>
@@ -291,41 +318,85 @@ function openBulk() {
 ?  : 불확실한 칸 뒤에 붙임 → 확인 필요로 표시
 #  : 주석(취소된 행 등, 무시됨)</pre>
     </details>
-    <div class="f"><label>변환된 텍스트</label>
-      <textarea id="impText" rows="7" placeholder="여기에 붙여넣기&#10;예) 1|09:00|홍길동|휠체어|도수+PT@09:40|" autocomplete="off"></textarea></div>
-    <div class="row"><button type="button" class="btn" data-act="impFile">파일 불러오기</button><input type="file" id="impFile" accept=".txt,.csv,.tsv,text/plain" hidden></div>
+    <details class="howto" id="impSrc" open><summary>변환된 텍스트 붙여넣기 (다시 붙여넣으면 표가 새로 만들어집니다)</summary>
+      <div class="f"><textarea id="impText" rows="7" placeholder="여기에 붙여넣기&#10;예) 1|09:00|홍길동|휠체어|도수+PT@09:40|" autocomplete="off"></textarea></div>
+    </details>
+    <div class="row"><button type="button" class="btn" data-act="impFile">파일 불러오기</button><button type="button" class="btn" data-act="impAdd">행 직접 추가</button><input type="file" id="impFile" accept=".txt,.csv,.tsv,text/plain" hidden></div>
     <div id="impPreview"></div>
     <div class="acts"><button type="button" data-act="close">닫기</button><button type="button" class="pri" id="impGo" data-act="impGo" disabled>가져오기</button></div>`);
 }
-function setImpText(text) {
-  imp.text = text; imp.parsed = parseImport(text); imp.ov = {}; imp.ackDate = false;
+function setImpText(text, collapse) {
+  imp.text = text; imp.parsed = parseImport(text); imp.ov = {}; imp.ackDate = false; imp.edit = null;
+  if (collapse && imp.parsed.rows.length) { const d = $('#impSrc'); if (d) d.open = false; }
   renderImpPreview();
 }
 let impTimer = null;
 document.addEventListener('input', ev => {
-  if (!imp || ev.target.id !== 'impText') return;
-  clearTimeout(impTimer); impTimer = setTimeout(() => setImpText(ev.target.value), 350);
+  if (!imp) return; const t = ev.target;
+  if (t.id === 'impText') {
+    const paste = ev.inputType === 'insertFromPaste' || ev.inputType === 'insertFromDrop';
+    clearTimeout(impTimer); impTimer = setTimeout(() => setImpText(t.value, paste), paste ? 0 : 350);
+  } else if (t.dataset?.cell === 'memo') {         // 입력 중에는 값만 저장 (다시 그리면 키보드가 내려감) — 확정은 change 에서
+    const row = imp.parsed.rows[Number(t.dataset.i)]; if (row) row.fields[5] = t.value;
+  }
 });
+function impRxRebuild(row, r, mutate) {            // 처방 칸을 시술 목록에서 다시 만든다
+  const list = r.items.map(it => ({ label: it.cat ? it.cat.label : it.token, at: it.at || '', cid: it.cat?.id, token: it.token }));
+  mutate(list);
+  row.fields[4] = list.filter(x => x.label).map(x => x.label + (x.at ? '@' + x.at : '')).join('+');
+}
+function impCellChange(t) {
+  const i = Number(t.dataset.i), row = imp.parsed.rows[i], r = imp.view.rows[i]; if (!row || !r) return;
+  const o = (imp.ov[i] = imp.ov[i] || {}), k = t.dataset.cell, v = t.value;
+  if (k === 'room') { row.fields[0] = v; delete o.pid; }
+  else if (k === 'time') { row.fields[1] = v; delete o.pm; }
+  else if (k === 'name') {
+    const p = v && patient(v);
+    if (p) { o.pid = p.id; row.fields[0] = String(p.room); row.fields[2] = p.name; } else { delete o.pid; row.fields[2] = ''; }
+  } else if (k === 'mob') { row.fields[3] = v ? MOB[v].label : ''; delete o.mob; }
+  else if (k === 'memo') row.fields[5] = v;
+  else if (k === 'rxk' || k === 'rxat' || k === 'rxadd') {
+    const n = Number(t.dataset.k);
+    impRxRebuild(row, r, list => {
+      if (k === 'rxadd') { const c = v && db.cats.find(x => x.id === v); if (c) list.push({ label: c.label, at: '' }); }
+      else if (k === 'rxat') list[n].at = v;
+      else if (v === '__rm__') list.splice(n, 1);
+      else { const c = db.cats.find(x => x.id === v); if (c) { if (!list[n].cid && list[n].token && nk(list[n].token) !== nk(c.label)) o.learn = [...(o.learn || []), { cid: c.id, token: list[n].token }]; list[n].label = c.label; } }
+    });
+  }
+  renderImpPreview();
+}
 document.addEventListener('change', ev => {
   if (!imp) return; const t = ev.target;
   if (t.id === 'impFile') {
     const f = t.files[0]; if (!f) return;
     if (f.size > IMP.MAX_CHARS * 3) return toast('파일이 너무 큽니다', '텍스트 파일(.txt)만 가능합니다');
-    f.text().then(txt => { $('#impText').value = txt; setImpText(txt); }).catch(() => toast('파일을 읽지 못했습니다', ''));
+    f.text().then(txt => { $('#impText').value = txt; setImpText(txt, true); }).catch(() => toast('파일을 읽지 못했습니다', ''));
     t.value = ''; return;
   }
+  if (t.dataset?.cell) return impCellChange(t);
   const k = t.dataset?.ov; if (!k) return;
   const i = Number(t.dataset.i), o = (imp.ov[i] = imp.ov[i] || {});
   if (k === 'include') o.include = t.checked;
-  else if (k === 'pid') o.pid = t.value || undefined;
-  else if (k === 'mob') o.mob = t.value || undefined;
-  else if (k === 'cid') { o.cids = o.cids || {}; o.cids[Number(t.dataset.k)] = t.value || undefined; }
   else if (k === 'mode') imp.mode = t.value;
   else if (k === 'ackDate') imp.ackDate = t.checked;
   renderImpPreview();
 });
 sheet.addEventListener('close', () => { imp = null; });
 
+function impCell(i, k) { imp.edit = imp.edit && imp.edit.i === i && imp.edit.k === k ? null : { i, k }; renderImpPreview(); }
+function impAdd() {
+  const rows = imp.parsed.rows;
+  rows.push({ line: (rows.length ? rows[rows.length - 1].line : 0) + 1, raw: '', manual: true, fields: ['', '', '', '', '', ''] });
+  imp.edit = { i: rows.length - 1, k: 'room' };
+  renderImpPreview();
+}
+function impDel(i) {
+  imp.parsed.rows.splice(i, 1);
+  const ov = {}; Object.keys(imp.ov).forEach(k => { k = Number(k); if (k < i) ov[k] = imp.ov[k]; else if (k > i) ov[k - 1] = imp.ov[k]; });
+  imp.ov = ov; imp.edit = null;
+  renderImpPreview();
+}
 function impPm(i) { const o = (imp.ov[i] = imp.ov[i] || {}); o.pm = !o.pm; renderImpPreview(); }
 function impAllPm() { imp.view.rows.filter(r => r.pmAvail).forEach(r => { (imp.ov[r.i] = imp.ov[r.i] || {}).pm = true; }); renderImpPreview(); }
 function impAllWarn() {
