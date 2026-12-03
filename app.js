@@ -724,6 +724,9 @@ document.addEventListener('click', ev => {
     case 'impFile': $('#impFile').click(); break;
     case 'impAllWarn': impAllWarn(); break;
     case 'impPm': impPm(Number(t.dataset.i)); break;
+    case 'impCell': impCell(Number(t.dataset.i), t.dataset.k); break;
+    case 'impAdd': impAdd(); break;
+    case 'impDel': impDel(Number(t.dataset.i)); break;
     case 'impAllPm': impAllPm(); break;
     case 'impGo': impGo(); break;
     case 'goSettings': sheetY = null; closeSheet(); tab = 'settings'; render(); scrollTo(0, 0); break;
